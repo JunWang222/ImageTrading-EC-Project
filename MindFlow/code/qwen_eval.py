@@ -75,7 +75,7 @@ def prepare_inputs(prepared, n_rows, scale_rows, seed):
     return rows, charts, raw_valid, {"ewsd": ewsd, "strips": scales, "tab": scaler.state()}
 
 
-def prepare_shared_validation(prepared, shared_keys, references, n_rows, seed):
+def prepare_shared_validation(prepared, shared_keys, references, n_rows, seed, rank_limit=None):
     """Render the original CNN inputs and attach CNN scores on the same validation keys."""
     b = references / "step6b_final_model/final_20261125_222625"
     d = references / "step6d_pure_image/pure_20261127_023749"
@@ -84,10 +84,22 @@ def prepare_shared_validation(prepared, shared_keys, references, n_rows, seed):
     cell = next(c for c in config["cells"] if c["name"] == "vol_h1")
     keys = ["security_index", "end_index"]
     cols = keys + ["decision_date", "label"]
-    rows = pd.read_parquet(shared_keys, columns=cols)
+    if rank_limit is None:
+        rows = pd.read_parquet(shared_keys, columns=cols)
+    else:
+        ranked = pd.read_parquet(shared_keys, columns=cols + ["rank_in_day"])
+        rows = ranked.loc[ranked.rank_in_day.lt(rank_limit), cols]
+        if (len(rows) != n_rows or rows.decision_date.isna().any()
+                or not rows.groupby("decision_date").size().eq(rank_limit).all()
+                or ranked.loc[ranked.rank_in_day.lt(rank_limit)]
+                         .duplicated(["decision_date", "rank_in_day"]).any()
+                or ranked.rank_in_day.lt(0).any()):
+            raise ValueError("Shared ranked validation has unexpected rows or ranks")
     if rows.empty or rows[cols].isna().any().any() or rows.duplicated(keys).any():
         raise ValueError("Shared validation keys must be nonempty, nonnull and unique")
-    rows = rows.sample(n=min(n_rows, len(rows)), random_state=seed).sort_values(keys)
+    if rank_limit is None and n_rows < len(rows):
+        rows = rows.sample(n=n_rows, random_state=seed)
+    rows = rows.sort_values(keys).reset_index(drop=True)
     final = json.loads((b / "final_choice.json").read_text())["final"]
     for style, path, score_column in (
         ("6b", b / "vol_h1/predictions_with_references.parquet", f"score_ind_{final}"),
@@ -215,7 +227,7 @@ def score_chunks(output, style, chart, numbers, model, processor, ids, shared, r
 
 
 def run(prepared, bundle, output_root, n_rows=32, scale_rows=2000, seed=69, revision="main",
-        shared_keys=None, references=None, run_id=None):
+        shared_keys=None, references=None, run_id=None, rank_limit=None):
     import transformers
     from transformers import AutoProcessor, Qwen2_5_VLForConditionalGeneration
 
@@ -225,6 +237,8 @@ def run(prepared, bundle, output_root, n_rows=32, scale_rows=2000, seed=69, revi
         raise ValueError("Use 1–247 validation days and at least two training scale windows")
     if (shared_keys is None) != (references is None):
         raise ValueError("Supply both shared validation keys and CNN references")
+    if rank_limit is not None and (rank_limit < 1 or shared_keys is None):
+        raise ValueError("Rank filtering requires shared validation and a positive rank limit")
     repo = Path(__file__).resolve().parents[2]
     if run_id is not None and (Path(run_id).name != run_id or run_id in ("", ".", "..")):
         raise ValueError("Run ID must be a single directory name")
@@ -242,7 +256,7 @@ def run(prepared, bundle, output_root, n_rows=32, scale_rows=2000, seed=69, revi
         rows, charts, numbers, prep = prepare_inputs(prepared, n_rows, scale_rows, seed)
     else:
         rows, charts, numbers, prep = prepare_shared_validation(
-            prepared, shared_keys, references, n_rows, seed,
+            prepared, shared_keys, references, n_rows, seed, rank_limit,
         )
         print(f"Aligned {len(rows):,} validation rows with 6b and 6d CNN predictions", flush=True)
     settings = {
@@ -265,6 +279,8 @@ def run(prepared, bundle, output_root, n_rows=32, scale_rows=2000, seed=69, revi
         "image_processor_class": type(processor.image_processor).__name__,
         "image_processor": processor.image_processor.to_dict(),
     }
+    if rank_limit is not None:
+        settings["shared_rank_limit"] = rank_limit
     columns = ["security_index", "end_index", "decision_date", "bar_of_day",
                "label", "abs_return", "train_abs_return_median"]
     if shared_keys is not None:
@@ -336,6 +352,7 @@ def main():
     reference.add_argument("--lora-reference", type=Path, help="Completed frozen-probe run directory")
     reference.add_argument("--shared-validation", type=Path, help="Shared validation keys Parquet")
     parser.add_argument("--cnn-references", type=Path, help="Directory containing the original 6b and 6d runs")
+    parser.add_argument("--shared-rank-limit", type=int, help="Keep shared validation rows with rank_in_day below this value")
     parser.add_argument("--train-rows", type=int, help="Optional probe training cap (pilot default: 2000)")
     parser.add_argument("--shared-train", type=Path, help="Canonical training keys for shared probe")
     parser.add_argument("--run-id", help="Stable directory name for restarting a run")
@@ -353,7 +370,8 @@ def main():
                   shared_train=args.shared_train, run_id=args.run_id)
     else:
         run(args.prepared, args.bundle, args.output, args.rows, args.scale_rows, revision=args.revision,
-            shared_keys=args.shared_validation, references=args.cnn_references, run_id=args.run_id)
+            shared_keys=args.shared_validation, references=args.cnn_references, run_id=args.run_id,
+            rank_limit=args.shared_rank_limit)
 
 
 if __name__ == "__main__":

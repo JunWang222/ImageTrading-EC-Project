@@ -57,9 +57,19 @@ def build_shared_inputs(prepared, reference, settings, prep, shared_train, limit
     store = Store(prepared)
     original, median = ic.cell_rows(store, cell, "train", pd.read_parquet(b / "windows_train.parquet"))
     columns = KEYS + ["decision_date", "label"]
-    train = pd.read_parquet(shared_train, columns=columns)
+    train = pd.read_parquet(shared_train)
+    ranked = "order" in train
+    if ranked:
+        if limit not in (2000, 10000, 50000):
+            raise ValueError("Ranked training requires --train-rows 2000, 10000 or 50000")
+        train = train.loc[train.order.lt(limit)].sort_values("order").reset_index(drop=True)
+        if train.order.tolist() != list(range(limit)) or train.duplicated(KEYS).any():
+            raise ValueError("Ranked training prefix has missing or duplicate rows")
+        expected_train = train[KEYS].merge(original, on=KEYS, how="left", validate="one_to_one")
+    else:
+        expected_train = original
     for actual, expected, split in (
-        (train, original, "train"),
+        (train, expected_train, "train"),
         (reference, ic.cell_rows(store, cell, "validation", reference, median)[0], "validation"),
     ):
         pd.testing.assert_frame_equal(
@@ -67,7 +77,8 @@ def build_shared_inputs(prepared, reference, settings, prep, shared_train, limit
             expected[columns].sort_values(KEYS).reset_index(drop=True),
             check_dtype=False, obj=f"shared {split} rows",
         )
-    if limit is not None:
+    train = train[columns]
+    if limit is not None and not ranked:
         train = train.sample(n=min(limit, len(train)), random_state=settings["seed"])
     scaler = fm.scaler_from_state(prep["tab"])
     rv = regime.rv_tables(store, min_bars=config["settings"]["min_bars"])
