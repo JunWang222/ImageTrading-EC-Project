@@ -12,6 +12,7 @@ HERE = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from cells import grid_cells, probe_cells, indicator_cells, daily_cells, daily_pretrained_cells, \
     feature_cells, summary_cells, regime_cells, final_cells, vol_use_cells, distill_cells, pure_cells, pure_distill_cells, inside_cells, compact_cells  # noqa: E402
+from cells_llava import llava_cells  # noqa: E402
 
 NOTEBOOKS = {
     "Step1a_Daily_JKX_CNN.ipynb": daily_cells,
@@ -31,17 +32,19 @@ NOTEBOOKS = {
     "Step7b_Distillation.ipynb": distill_cells,
     "Step7b_plus_Pure_Image_Distillation.ipynb": pure_distill_cells,
     "Step8a_Inside_Pure_CNN.ipynb": inside_cells,
+    "Step9a1_LLaVA.ipynb": llava_cells,
 }
+GPU_TYPE = {"Step9a1_LLaVA.ipynb": "T4"}          # default: L4
 
 
-def write(cells, path, gpu=True):
+def write(cells, path, gpu=True, gpu_type="L4"):
     for i, c in enumerate(cells):
         c["id"] = f"c{i:02d}"
     meta = {"kernelspec": {"display_name": "Python 3", "name": "python3"}, "language_info": {"name": "python"},
             "colab": {"provenance": []}}
     if gpu:
         meta.update(accelerator="GPU")
-        meta["colab"]["gpuType"] = "L4"
+        meta["colab"]["gpuType"] = gpu_type
     nb = {"cells": cells, "nbformat": 4, "nbformat_minor": 5, "metadata": meta}
     Path(path).write_text(json.dumps(nb, indent=1, ensure_ascii=False) + "\n")
 
@@ -50,7 +53,7 @@ def main():
     out = Path(sys.argv[1]) if len(sys.argv) > 1 else HERE
     out.mkdir(parents=True, exist_ok=True)
     for name, make in NOTEBOOKS.items():
-        write(make(), out / name, gpu=not name.startswith(("Step4b", "Step5", "Step6a", "Step6c")))
+        write(make(), out / name, gpu=not name.startswith(("Step4b", "Step5", "Step6a", "Step6c")), gpu_type=GPU_TYPE.get(name, "L4"))
         print("wrote", out / name)
 
 
