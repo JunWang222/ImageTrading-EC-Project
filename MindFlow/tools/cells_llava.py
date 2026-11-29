@@ -78,7 +78,8 @@ STEP6B_DIR = mf.run_folder(HERE, "6b") / INFO["step6b"]
 CELL = INFO["cell"]
 from datetime import datetime, timezone
 RESUME = RUN_ID is not None
-RUN_ID = RUN_ID or ("local_smoke" if SMOKE else datetime.now(timezone.utc).strftime(f"llava_{MODEL}_%Y%m%d_%H%M%S"))
+if RUN_ID is None:                   # (indented so that `run_notebook.py --set RUN_ID=...` finds one line)
+    RUN_ID = "local_smoke" if SMOKE else datetime.now(timezone.utc).strftime(f"llava_{MODEL}_%Y%m%d_%H%M%S")
 RUN_DRIVE = HERE / "runs" / "step9a1_llava" / RUN_ID
 assert RUN_DRIVE.exists() or not RESUME, f"{RUN_DRIVE} not found"
 RUN_DRIVE.mkdir(parents=True, exist_ok=True)
