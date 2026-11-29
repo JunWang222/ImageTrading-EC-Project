@@ -41,15 +41,17 @@ torch.backends.cudnn.benchmark = True
 `RUN_ID` to the printed id and Run all: finished variants are skipped.
 
 **Time (estimate, not measured):** one variant costs about one Step 6d training: about 15 minutes on an A100 (5 epochs
-of about 3 minutes in Step 6f), 1–1.5 hours on an L4. Ten variants: about 2.5–3 hours on an A100. The order puts
-the regularizers first and the four seeds last, so the run can be split over sessions.
+of about 3 minutes in Step 6f), 1–1.5 hours on an L4. The default five (`ema`, `adamw_10`, `drop_75`, `seed_1`, `seed_2`): about 1.5 hours on an A100, 5–7 hours on an
+L4. All ten: about 2.5–3 hours on an A100. The seeds are the noise floor: how much a retrain with the same rule moves
+AUC and log loss by chance.
 """), code("""
 SMOKE = LOCAL_TEST
 assert DEVICE.type == "cuda" or SMOKE, "Select a GPU runtime (A100 or L4)"
 RUN_ID = None
 STEP6D_RUN = None
 HORIZONS = [1]
-VARIANTS = list(rz.VARIANTS)          # regularizers first, then seed_1..seed_4
+VARIANTS = ["ema", "adamw_10", "drop_75", "seed_1", "seed_2"]   # hard regularizers + 2 seeds (noise floor)
+# all ten: VARIANTS = list(rz.VARIANTS)  (adds adamw_1, drop_25, smooth_05, seed_3, seed_4)
 if SMOKE:
     VARIANTS = ["ema", "adamw_10", "smooth_05", "seed_1"]
 GAP_ROWS = 300 if SMOKE else 50_000   # fixed training subset for the eval-mode train loss

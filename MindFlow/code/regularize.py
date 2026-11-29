@@ -31,7 +31,7 @@ from torch.optim.swa_utils import AveragedModel, get_ema_multi_avg_fn
 import indicator_cnn as ic
 import pure_image as pi
 
-__version__ = "2026-11-28.1"
+__version__ = "2026-11-29.1"
 
 REF = "pure_all"
 VARIANTS = {
@@ -55,7 +55,7 @@ LABELS = {
     "drop_75": "dropout 0.75",
     "smooth_05": "label smoothing 0.05",
     "seed_1": "6d rule, seed +1", "seed_2": "6d rule, seed +2", "seed_3": "6d rule, seed +3", "seed_4": "6d rule, seed +4",
-    "ens5": "ensemble of 5 seeds (6d + 4)",
+    "ens5": "seed ensemble (6d + the seeds run)",
 }
 
 
@@ -67,9 +67,9 @@ def pretty(name):
 
 
 def checks():
-    rows = [(f"reg_{v}", REF, f"{LABELS[v]} vs pure_all (6d)") for v in VARIANTS if v not in SEEDS]
-    rows.append(("reg_ens5", REF, "ensemble of 5 seeds vs pure_all (6d)"))
-    rows.append(("reg_ens5", "hgb_tab43", "ensemble of 5 seeds vs HGB 43"))
+    rows = [(f"reg_{v}", REF, f"{LABELS[v]} vs pure_all (6d)") for v in VARIANTS]   # seeds = noise floor
+    rows.append(("reg_ens5", REF, "seed ensemble vs pure_all (6d)"))
+    rows.append(("reg_ens5", "hgb_tab43", "seed ensemble vs HGB 43"))
     return rows
 
 
