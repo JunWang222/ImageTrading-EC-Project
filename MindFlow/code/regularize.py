@@ -4,7 +4,12 @@ The model shows little overfitting (validation loss is lowest at epoch 2-3, test
 distillation (a form of regularization) helped the small student. Does stronger regularization lower log loss or
 raise AUC on the same picture and rows? Each variant changes one thing in Step 6d's training rule:
 
-  ema          exponential moving average of the weights (decay 0.9995), used for early stopping and scoring
+  ema          exponential moving average of the weights (decay 0.9995), used for early stopping and scoring.
+               First run (2026-11-29): AUC fine but log loss 0.73 (worse than a constant). The EMA also averaged the
+               BatchNorm running statistics, which keep a large share of their start values (var 1) after 2-3 epochs
+               of 2,344 steps (0.9995^2344 = 0.31), so the averaged model is badly calibrated. Kept only as a record.
+  ema_bn       the fixed EMA: decay warm-up min(0.9995, (1+n)/(10+n)), weights only, and BatchNorm statistics
+               recomputed for the averaged weights on BN_BATCHES training batches before every evaluation
   adamw_1      AdamW with decoupled weight decay 1 (6d: Adam, no decay)
   adamw_10     AdamW with decoupled weight decay 10 (hard)
   drop_25      head dropout 0.25 (6d: 0.5), the weaker direction
@@ -31,11 +36,12 @@ from torch.optim.swa_utils import AveragedModel, get_ema_multi_avg_fn
 import indicator_cnn as ic
 import pure_image as pi
 
-__version__ = "2026-11-29.1"
+__version__ = "2026-11-29.2"
 
 REF = "pure_all"
 VARIANTS = {
     "ema": dict(ema=0.9995),
+    "ema_bn": dict(ema=0.9995, ema_bn=True),
     "adamw_1": dict(optimizer="adamw", weight_decay=1.0),
     "adamw_10": dict(optimizer="adamw", weight_decay=10.0),
     "drop_25": dict(dropout=0.25),
@@ -48,7 +54,8 @@ VARIANTS = {
 }
 SEEDS = [v for v in VARIANTS if v.startswith("seed_")]
 LABELS = {
-    "ema": "weight EMA (0.9995)",
+    "ema": "weight EMA (0.9995), BN stats averaged (broken)",
+    "ema_bn": "weight EMA (0.9995, warm-up), BN recomputed",
     "adamw_1": "AdamW, weight decay 1",
     "adamw_10": "AdamW, weight decay 10",
     "drop_25": "dropout 0.25",
@@ -77,7 +84,8 @@ def variant_settings(settings, variant):
     """Step 6d's settings with one change."""
     s = dict(settings)
     r = VARIANTS[variant]
-    s.update(optimizer=r.get("optimizer", "adam"), label_smoothing=r.get("label_smoothing", 0.0), ema=r.get("ema"))
+    s.update(optimizer=r.get("optimizer", "adam"), label_smoothing=r.get("label_smoothing", 0.0), ema=r.get("ema"),
+             ema_bn=r.get("ema_bn", False))
     if "weight_decay" in r:
         s["weight_decay"] = r["weight_decay"]
     if "dropout" in r:
@@ -92,6 +100,44 @@ def build(settings):
 
 # ----------------------------------------------------------------------------- training
 
+BN_BATCHES = 200   # training batches used to recompute BatchNorm statistics of the averaged weights (ema_bn)
+
+
+def warm_ema(decay):
+    """EMA with the usual warm-up, decay_n = min(decay, (1 + n) / (10 + n)), so the start weights fade quickly."""
+    @torch.no_grad()
+    def update(ema_params, model_params, n):
+        d = min(decay, (1.0 + float(n)) / (10.0 + float(n)))
+        if torch.is_floating_point(ema_params[0]):
+            torch._foreach_lerp_(ema_params, model_params, 1.0 - d)
+        else:
+            for a, b in zip(ema_params, model_params):
+                a.copy_(a * d + b * (1.0 - d))
+    return update
+
+
+@torch.no_grad()
+def recompute_bn(module, loader, device, amp, batches):
+    """BatchNorm running statistics for the current weights (cumulative average over `batches` training batches),
+    as torch.optim.swa_utils.update_bn does for SWA."""
+    bns = [m for m in module.modules() if isinstance(m, nn.modules.batchnorm._BatchNorm)]
+    if not bns:
+        return
+    momenta = {m: m.momentum for m in bns}
+    for m in bns:
+        m.reset_running_stats(); m.momentum = None
+    training = module.training
+    module.train()
+    for b, (x, t, _, _) in enumerate(loader):
+        if b >= batches:
+            break
+        with ic.autocast(device, amp):
+            module(x.to(device, non_blocking=True), t)
+    for m in bns:
+        m.momentum = momenta[m]
+    module.train(training)
+
+
 def fit(model, train_loader, es_loader, y_es, settings, device, out_dir, drive_dir=None):
     """Step 6d's loop (ic.fit) with three switches from `settings`: optimizer ("adam" with L2 as in 6d, or "adamw"
     with decoupled decay), label_smoothing, and ema (decay; the averaged weights are early-stopped and saved).
@@ -99,8 +145,13 @@ def fit(model, train_loader, es_loader, y_es, settings, device, out_dir, drive_d
     out_dir = Path(out_dir); out_dir.mkdir(parents=True, exist_ok=True)
     opt_cls = torch.optim.AdamW if settings["optimizer"] == "adamw" else torch.optim.Adam
     optimizer = opt_cls(model.parameters(), lr=settings["learning_rate"], weight_decay=settings["weight_decay"])
-    ema = (AveragedModel(model, multi_avg_fn=get_ema_multi_avg_fn(settings["ema"]), use_buffers=True)
-           if settings.get("ema") else None)
+    ema_bn = settings.get("ema_bn", False)
+    if not settings.get("ema"):
+        ema = None
+    elif ema_bn:                                         # weights only; BN statistics recomputed before each eval
+        ema = AveragedModel(model, multi_avg_fn=warm_ema(settings["ema"]), use_buffers=False)
+    else:
+        ema = AveragedModel(model, multi_avg_fn=get_ema_multi_avg_fn(settings["ema"]), use_buffers=True)
     amp, smooth = settings["amp"], settings["label_smoothing"]
     history, best, bad, first = [], np.inf, 0, 1
     for src in (out_dir, drive_dir):
@@ -137,6 +188,8 @@ def fit(model, train_loader, es_loader, y_es, settings, device, out_dir, drive_d
                 print(f"    batch {b}/{n_batches} loss {loss_sum / seen:.4f} "
                       f"{seen / (time.perf_counter() - start):.0f} img/s", flush=True)
         scored = ema.module if ema is not None else model
+        if ema_bn:
+            recompute_bn(scored, train_loader, device, amp, BN_BATCHES)
         p = ic.predict(scored, es_loader, device, amp)
         row = dict(epoch=epoch, train_loss=loss_sum / seen, train_seconds=time.perf_counter() - start,
                    es_log_loss=log_loss(y_es, np.clip(p, 1e-7, 1 - 1e-7), labels=[0, 1]),

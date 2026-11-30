@@ -12,7 +12,8 @@ strong regularizer, did help the small student. Each variant changes one thing i
 
 | variant | change | expectation |
 |---|---|---|
-| `ema` | exponential moving average of the weights (0.9995), used for early stopping and scoring | smoother weights, often lower log loss |
+| `ema_bn` | exponential moving average of the weights (0.9995, with warm-up), BatchNorm statistics recomputed for the averaged weights; used for early stopping and scoring | smoother weights, often lower log loss |
+| `ema` | first EMA version: also averaged the BatchNorm statistics, which kept their start values and broke calibration (log loss 0.73). Kept as a record only | – |
 | `adamw_1`, `adamw_10` | AdamW with decoupled weight decay 1 / 10 (6d: none) | `10` is the hard one |
 | `drop_25`, `drop_75` | head dropout 0.25 / 0.75 (6d: 0.5) | one weaker, one harder |
 | `smooth_05` | label smoothing 0.05 | pulls probabilities toward 0.5: likely worse log loss |
@@ -38,10 +39,11 @@ torch.backends.cudnn.benchmark = True
     c += [md("""
 ## 2. Configuration
 `STEP6D_RUN = None` takes the newest Step 6d run (which names its Step 6b run). **To resume after a disconnect**, set
-`RUN_ID` to the printed id and Run all: finished variants are skipped.
+`RUN_ID` to the printed id and Run all: finished variants are skipped. The same works for **adding a variant to a
+finished run** (e.g. `ema_bn` to run regularize_20261129_211409): only the new variant is trained.
 
 **Time (estimate, not measured):** one variant costs about one Step 6d training: about 15 minutes on an A100 (5 epochs
-of about 3 minutes in Step 6f), 1–1.5 hours on an L4. The default five (`ema`, `adamw_10`, `drop_75`, `seed_1`, `seed_2`): about 1.5 hours on an A100, 5–7 hours on an
+of about 3 minutes in Step 6f), 1–1.5 hours on an L4. The default five (`ema_bn`, `adamw_10`, `drop_75`, `seed_1`, `seed_2`): about 1.5 hours on an A100, 5–7 hours on an
 L4. All ten: about 2.5–3 hours on an A100. The seeds are the noise floor: how much a retrain with the same rule moves
 AUC and log loss by chance.
 """), code("""
@@ -50,10 +52,10 @@ assert DEVICE.type == "cuda" or SMOKE, "Select a GPU runtime (A100 or L4)"
 RUN_ID = None
 STEP6D_RUN = None
 HORIZONS = [1]
-VARIANTS = ["ema", "adamw_10", "drop_75", "seed_1", "seed_2"]   # hard regularizers + 2 seeds (noise floor)
-# all ten: VARIANTS = list(rz.VARIANTS)  (adds adamw_1, drop_25, smooth_05, seed_3, seed_4)
+VARIANTS = ["ema_bn", "adamw_10", "drop_75", "seed_1", "seed_2"]   # hard regularizers + 2 seeds (noise floor)
+# all ten: VARIANTS = [v for v in rz.VARIANTS if v != "ema"]  (adds adamw_1, drop_25, smooth_05, seed_3, seed_4)
 if SMOKE:
-    VARIANTS = ["ema", "adamw_10", "smooth_05", "seed_1"]
+    VARIANTS = ["ema_bn", "adamw_10", "smooth_05", "seed_1"]
 GAP_ROWS = 300 if SMOKE else 50_000   # fixed training subset for the eval-mode train loss
 REF = rz.REF
 ENS = [REF] + [f"reg_{s}" for s in rz.SEEDS if s in VARIANTS]   # members of the seed ensemble
@@ -74,7 +76,7 @@ mf.save_settings(RUN_DRIVE, RESUME, settings=SETTINGS, variants={v: rz.VARIANTS[
 print("RUN_ID:", RUN_ID, "->", RUN_DRIVE)
 print("Step 6d run:", STEP6D_DIR.name, "| Step 6b run:", STEP6B_DIR.name, "| cells:", [c["name"] for c in CELLS])
 display(pd.DataFrame([dict(variant=v, label=rz.LABELS[v], **{k: rz.variant_settings(SETTINGS, v)[k] for k in
-                      ("optimizer", "weight_decay", "dropout", "label_smoothing", "ema", "seed")}) for v in VARIANTS]))
+                      ("optimizer", "weight_decay", "dropout", "label_smoothing", "ema", "ema_bn", "seed")}) for v in VARIANTS]))
 """), md("""
 ## 3. Step 6d's windows, numbers and strip scales
 """), code("""
