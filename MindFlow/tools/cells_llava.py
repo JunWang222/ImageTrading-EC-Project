@@ -47,7 +47,9 @@ print("llava_eval", le.__version__, "| indicator_cnn", ic.__version__)
     c += [md("""
 ## 2. Configuration
 `QUICK = True` reads 4 evaluation rows per day (964) and 500 training rows: a timing run and a first look.
-`QUICK = False` is the Step 9a protocol: 40 per day (9,640) and `TRAIN_ROWS` training rows (2,000 or 10,000).
+`QUICK = False` is the Step 9a protocol: 40 per day (9,640) and the training sizes in `TRAIN_SIZES`
+(`[2_000]`, or several nested sizes such as `[2_000, 10_000, 50_000]`: the rows are scored once and a probe is
+fitted on each prefix).
 The rows are nested, so a finished `QUICK` run continues as the full run: set `RUN_ID` to its id, `QUICK = False`,
 Run all. The same works after a disconnect (scores are saved every 128 rows).
 
@@ -60,7 +62,7 @@ RUN_ID = None
 MODEL = "0.5b"                       # "0.5b" or "7b"
 QUICK = True
 EVAL_PER_DAY = 4 if QUICK else 40
-TRAIN_ROWS = 500 if QUICK else 2_000   # probe training rows: `order < TRAIN_ROWS`
+TRAIN_SIZES = [500] if QUICK else [2_000]   # probe training rows `order < N`, one probe per N (nested sizes)
 STYLES = ["6d", "6b"]
 CANVAS = "tiles"                     # "tiles" (exact pixels) or "raw" (the processor resizes)
 BATCH = 8
@@ -68,7 +70,8 @@ FOUR_BIT = False
 N_BOOT = 300
 RELEASE_RUNTIME = True               # disconnect the runtime when the notebook finishes (saves compute units)
 if SMOKE:
-    EVAL_PER_DAY, TRAIN_ROWS, BATCH, N_BOOT = 2, 48, 2, 20
+    EVAL_PER_DAY, TRAIN_SIZES, BATCH, N_BOOT = 2, [24, 48], 2, 20
+TRAIN_ROWS = max(TRAIN_SIZES)        # the rows that are scored
 MODEL_ID = le.MODELS[MODEL]
 SHARED = HERE / "runs" / "step9a_shared"
 assert (SHARED / "rows_valid.parquet").exists(), "run tools/make_llm_rows.py first (Step 9a shared rows)"
@@ -151,7 +154,7 @@ print(f"{MODEL_ID}: {PARAMS['total']:,} parameters, {DTYPE}, loaded in {time.per
 print("answer token ids (A, B):", le.answer_ids(processor.tokenizer), "| transformers", transformers.__version__)
 SETTINGS_FILE = RUN_DRIVE / ("settings_resume.json" if RESUME else "settings.json")
 _ = SETTINGS_FILE.write_text(json.dumps(dict(
-    SIGNATURE, llava_eval=le.__version__, run_id=RUN_ID, quick=QUICK, eval_per_day=EVAL_PER_DAY, train_rows=TRAIN_ROWS, styles=STYLES, batch=BATCH,
+    SIGNATURE, llava_eval=le.__version__, run_id=RUN_ID, quick=QUICK, eval_per_day=EVAL_PER_DAY, train_sizes=TRAIN_SIZES, styles=STYLES, batch=BATCH,
     n_boot=N_BOOT, cell=CELL, parameters=PARAMS, dtype=DTYPE, gpu=GPU, model_revision=REVISION,
     torch=torch.__version__, transformers=transformers.__version__, bundle=mf.BUNDLE_NAME), indent=2, default=str))
 """), md("""
@@ -180,25 +183,36 @@ if DEVICE.type == "cuda":
 the 6b style. Differences are model − reference with 95% intervals from resampling whole days; for log loss,
 lower is better. 0.5 AUC and 0.6931 log loss are a coin flip.
 """), code("""
-ytr, yev = TR.label.to_numpy(), EV.label.to_numpy()
-LEVELS, pairs = {}, [(r, None) for r in REFS]
+ytr, yev, dtr = TR.label.to_numpy(), EV.label.to_numpy(), TR.decision_date.to_numpy()
+assert (TR.order.to_numpy() == np.arange(len(TR))).all() or SMOKE     # so the first n rows are `order < n`
+SIZES = sorted({min(n, len(TR)) for n in TRAIN_SIZES})
+TAG = {n: "" if len(SIZES) == 1 else f"_{n}" for n in SIZES}           # one size: the names of the first runs
+LEVELS, METHODS, pairs = {}, {}, [(r, None) for r in REFS]
 for s in STYLES:
     ze, zt = Z[s, "eval"], Z[s, "train"]
-    assert (ze[KEYS].to_numpy() == PRED[KEYS].to_numpy()).all()
+    assert (ze[KEYS].to_numpy() == PRED[KEYS].to_numpy()).all() and (zt[KEYS].to_numpy() == TR[KEYS].to_numpy()).all()
     r = f"score_{le.CNN[s]}"
     PRED[f"{s}_logit_a"], PRED[f"{s}_logit_b"] = ze.logit_a.to_numpy(), ze.logit_b.to_numpy()
     PRED[f"{s}_zero_shot"] = ze.prob.to_numpy()
     LEVELS[f"{s}_zero_shot"] = dict(input_style=s, level="zero-shot", trainable=0, train_rows=0)
-    PRED[f"{s}_zero_shot_cal"], cal = le.platt(zt.logit_a - zt.logit_b, ytr, ze.logit_a - ze.logit_b)
-    LEVELS[f"{s}_zero_shot_cal"] = dict(input_style=s, level="zero-shot, recalibrated on training rows", trainable=2,
-                                         train_rows=len(TR), note=json.dumps(cal))
-    PRED[f"{s}_probe"], info = le.probe_cv(E[s, "train"], ytr, TR.decision_date.to_numpy(), E[s, "eval"])
-    LEVELS[f"{s}_probe"] = dict(input_style=s, level="probe (logistic regression, C by CV on training days)",
-                                trainable=info["parameters"], train_rows=len(TR), note=f"C = {info['C']}")
-    PRED[f"{s}_probe_9a2"], info = le.probe_9a2(E[s, "train"], ytr, E[s, "eval"], yev, RUN_DRIVE / s / "probe_9a2")
-    LEVELS[f"{s}_probe_9a2"] = dict(input_style=s, level="probe (Step 9a2's head: best epoch on the evaluation rows)",
-                                    trainable=info["parameters"], train_rows=len(TR), note=f"best epoch {info['best_epoch']} of {info['epochs']}")
-    pairs += [(f"{s}_{k}", r if r in PRED else None) for k in ("zero_shot", "zero_shot_cal", "probe", "probe_9a2")]
+    METHODS[s] = ["zero_shot"]
+    zd = (zt.logit_a - zt.logit_b).to_numpy()
+    for n in SIZES:
+        t0 = time.perf_counter()
+        PRED[f"{s}_zero_shot_cal{TAG[n]}"], cal = le.platt(zd[:n], ytr[:n], ze.logit_a - ze.logit_b)
+        LEVELS[f"{s}_zero_shot_cal{TAG[n]}"] = dict(input_style=s, level="zero-shot, recalibrated on training rows",
+                                                    trainable=2, train_rows=n, note=json.dumps(cal))
+        PRED[f"{s}_probe{TAG[n]}"], info = le.probe_cv(E[s, "train"][:n], ytr[:n], dtr[:n], E[s, "eval"])
+        LEVELS[f"{s}_probe{TAG[n]}"] = dict(input_style=s, level="probe (logistic regression, C by CV on training days)",
+                                            trainable=info["parameters"], train_rows=n, note=f"C = {info['C']}")
+        PRED[f"{s}_probe_9a2{TAG[n]}"], info = le.probe_9a2(E[s, "train"][:n], ytr[:n], E[s, "eval"], yev,
+                                                            RUN_DRIVE / s / f"probe_9a2{TAG[n]}")
+        LEVELS[f"{s}_probe_9a2{TAG[n]}"] = dict(input_style=s, level="probe (Step 9a2's head: best epoch on the evaluation rows)",
+                                                trainable=info["parameters"], train_rows=n,
+                                                note=f"best epoch {info['best_epoch']} of {info['epochs']}")
+        METHODS[s] += [f"{k}{TAG[n]}" for k in ("zero_shot_cal", "probe", "probe_9a2")]
+        print(f"{s}, {n:,} training rows: probes fitted in {time.perf_counter() - t0:.0f} s")
+    pairs += [(f"{s}_{k}", r if r in PRED else None) for k in METHODS[s]]
 TABLE = le.compare(PRED, pairs, N_BOOT)
 extra = pd.DataFrame([dict(model=k, **v) for k, v in LEVELS.items()])
 TABLE = TABLE.merge(extra, on="model", how="left")
@@ -215,18 +229,20 @@ display(TABLE[[k for k in show if k in TABLE]].round(4))
 ## 7. Takeaways
 """), code("""
 lines = [f"# Step 9a1, {MODEL_ID}" + (" (QUICK)" if QUICK else ""), "",
-         f"{len(EV):,} evaluation rows on {EV.decision_date.nunique()} days of 2023; probes trained on {len(TR):,} rows. "
+         f"{len(EV):,} evaluation rows on {EV.decision_date.nunique()} days of 2023; probes trained on "
+         f"{' / '.join(f'{n:,}' for n in SIZES)} rows. "
          f"{PARAMS['total']:,} parameters, {DTYPE}, {GPU}, canvas `{CANVAS}`.", ""]
 t = TABLE.set_index("model")
 for r in REFS:
     lines.append(f"- {r[6:]} (reference): AUC {t.auc[r]:.4f}, log loss {t.log_loss[r]:.4f}")
 for s in STYLES:
     lines.append(f"- **{le.STYLE_LABEL[s]}** ({sec[s]:.2f} s per row, {SPEED[(SPEED.input_style == s) & (SPEED.split == 'eval')].tokens_per_row.iloc[0]:.0f} tokens):")
-    for k in ("zero_shot", "zero_shot_cal", "probe", "probe_9a2"):
+    for k in METHODS[s]:
         x = t.loc[f"{s}_{k}"]
+        rows = f" ({x.train_rows:,.0f} training rows)" if len(SIZES) > 1 and x.train_rows > 0 else ""
         vs = (f"; vs {x.reference[6:]}: AUC {x.auc_diff:+.4f} [{x.auc_low:+.4f}, {x.auc_high:+.4f}] {x.auc_verdict}, "
               f"log loss {x.log_loss_diff:+.4f} [{x.ll_low:+.4f}, {x.ll_high:+.4f}] {x.ll_verdict}") if isinstance(x.get("reference"), str) else ""
-        lines.append(f"  - {x.level}: AUC {x.auc:.4f}, log loss {x.log_loss:.4f}{vs}")
+        lines.append(f"  - {x.level}{rows}: AUC {x.auc:.4f}, log loss {x.log_loss:.4f}{vs}")
 lines += ["", "`probe_9a2` keeps the epoch with the lowest log loss on the evaluation rows (Step 9a2's rule), so it is "
           "slightly optimistic; `probe` chooses nothing on them. Validation 2023 only; no test rows were read."]
 (RUN_DRIVE / "takeaways.md").write_text("\\n".join(lines) + "\\n")

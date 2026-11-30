@@ -33,7 +33,7 @@ import pure_image as pi
 import regime as rg
 from qwen_eval import LEGEND, QUESTION, answer_ids, evaluation_prompt
 
-__version__ = "2026-11-29.2"
+__version__ = "2026-11-30.1"
 
 MODELS = {"0.5b": "llava-hf/llava-onevision-qwen2-0.5b-ov-hf", "7b": "llava-hf/llava-onevision-qwen2-7b-ov-hf"}
 STYLES = ("6d", "6b")
@@ -213,29 +213,52 @@ def platt(z_train, y_train, z_eval):
     return m.predict_proba(np.asarray(z_eval, np.float64)[:, None])[:, 1], dict(slope=float(m.coef_[0, 0]), intercept=float(m.intercept_[0]))
 
 
-def probe_cv(x_train, y_train, days_train, x_eval, cs=(1e-4, 1e-3, 1e-2, 1e-1, 1.0), folds=5, seed=0):
+def _logistic(x, y, c, max_iter=500):
+    """L2-regularised logistic regression by full-batch L-BFGS in float64 (tensors on any device). The objective is
+    scikit-learn's `LogisticRegression(C=c)`, divided by C * n: mean log loss + |w|^2 / (2 C n), intercept free."""
+    w = torch.zeros(x.shape[1], dtype=x.dtype, device=x.device, requires_grad=True)
+    b = torch.zeros(1, dtype=x.dtype, device=x.device, requires_grad=True)
+    opt = torch.optim.LBFGS([w, b], lr=1.0, max_iter=max_iter, tolerance_grad=1e-7, tolerance_change=1e-12,
+                            history_size=20, line_search_fn="strong_wolfe")
+    k = 1.0 / (2.0 * c * len(x))
+
+    def closure():
+        opt.zero_grad()
+        loss = torch.nn.functional.binary_cross_entropy_with_logits(x @ w + b, y) + k * w.dot(w)
+        loss.backward()
+        return loss
+
+    opt.step(closure)
+    return w.detach(), b.detach()
+
+
+def probe_cv(x_train, y_train, days_train, x_eval, cs=(1e-5, 1e-4, 1e-3, 1e-2, 1e-1, 1.0), folds=5, device=None):
     """Logistic regression on standardised embeddings; C chosen by cross-validation over training days.
-    Nothing is chosen on the evaluation rows. Returns (probabilities, info)."""
-    from sklearn.linear_model import LogisticRegression
-    from sklearn.metrics import log_loss
+    Nothing is chosen on the evaluation rows. Fitted on `device` (the GPU when there is one), so 50,000 rows of a
+    3,584-wide embedding take seconds. Returns (probabilities, info)."""
     from sklearn.model_selection import GroupKFold
-    mean, std = x_train.mean(0), x_train.std(0)
+    device = device or torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    f = lambda a: torch.as_tensor(np.asarray(a), dtype=torch.float64, device=device)
+    xt, yt, xe = f(x_train), f(y_train), f(x_eval)
+    mean, std = xt.mean(0), xt.std(0, correction=0)
     std[~(std > 1e-6)] = 1.0
-    xt, xe = (x_train - mean) / std, (x_eval - mean) / std
+    xt, xe = (xt - mean) / std, (xe - mean) / std
     groups = pd.factorize(days_train)[0]
     folds = min(folds, len(np.unique(groups)))
+    bce = torch.nn.functional.binary_cross_entropy_with_logits
     cv = {}
     for c in cs:
         losses = []
-        for a, b in GroupKFold(folds).split(xt, y_train, groups):
+        for a, b in GroupKFold(folds).split(np.zeros(len(groups)), None, groups):
             if len(np.unique(y_train[a])) < 2:
                 continue
-            m = LogisticRegression(C=c, max_iter=300).fit(xt[a], y_train[a])
-            losses.append(log_loss(y_train[b], m.predict_proba(xt[b])[:, 1], labels=[0, 1]))
+            a, b = torch.as_tensor(a, device=device), torch.as_tensor(b, device=device)
+            w, w0 = _logistic(xt[a], yt[a], c)
+            losses.append(float(bce(xt[b] @ w + w0, yt[b])))
         cv[c] = float(np.mean(losses))
     best = min(cv, key=cv.get)
-    m = LogisticRegression(C=best, max_iter=1000).fit(xt, y_train)
-    return m.predict_proba(xe)[:, 1], dict(C=best, cv_log_loss=cv, parameters=int(xt.shape[1] + 1))
+    w, w0 = _logistic(xt, yt, best, max_iter=2000)
+    return torch.sigmoid(xe @ w + w0).cpu().numpy(), dict(C=best, cv_log_loss=cv, parameters=int(xt.shape[1] + 1))
 
 
 def probe_9a2(x_train, y_train, x_eval, y_eval, folder, seed=69, epochs=12, lr=1e-3):
