@@ -10,7 +10,11 @@ raise AUC on the same picture and rows? Each variant changes one thing in Step 6
                of 2,344 steps (0.9995^2344 = 0.31), so the averaged model is badly calibrated. Kept only as a record.
   ema_bn       the fixed EMA: decay warm-up min(0.9995, (1+n)/(10+n)), weights only, and BatchNorm statistics
                recomputed for the averaged weights on BN_BATCHES training batches before every evaluation
-  adamw_1      AdamW with decoupled weight decay 1 (6d: Adam, no decay)
+  adam_l2      classic L2 penalty: 6d's Adam with weight_decay 5e-4, i.e. loss + (5e-4 / 2) * ||w||^2 (the penalty's
+               gradient goes through Adam's scaling)
+  l1           L1 penalty: 6d's Adam with loss + 1e-5 * sum |w| over conv and linear weights (no bias, no BatchNorm)
+  adamw_1      AdamW with decoupled weight decay 1 (6d: Adam, no decay). Not an L2 penalty: the loss is unchanged and
+               every weight is shrunk by (1 - lr * decay) at each step, outside Adam's scaling
   adamw_10     AdamW with decoupled weight decay 10 (hard)
   drop_25      head dropout 0.25 (6d: 0.5), the weaker direction
   drop_75      head dropout 0.75 (hard)
@@ -36,12 +40,14 @@ from torch.optim.swa_utils import AveragedModel, get_ema_multi_avg_fn
 import indicator_cnn as ic
 import pure_image as pi
 
-__version__ = "2026-11-29.2"
+__version__ = "2026-11-30.1"
 
 REF = "pure_all"
 VARIANTS = {
     "ema": dict(ema=0.9995),
     "ema_bn": dict(ema=0.9995, ema_bn=True),
+    "adam_l2": dict(optimizer="adam", weight_decay=5e-4),
+    "l1": dict(l1=1e-5),
     "adamw_1": dict(optimizer="adamw", weight_decay=1.0),
     "adamw_10": dict(optimizer="adamw", weight_decay=10.0),
     "drop_25": dict(dropout=0.25),
@@ -56,8 +62,10 @@ SEEDS = [v for v in VARIANTS if v.startswith("seed_")]
 LABELS = {
     "ema": "weight EMA (0.9995), BN stats averaged (broken)",
     "ema_bn": "weight EMA (0.9995, warm-up), BN recomputed",
-    "adamw_1": "AdamW, weight decay 1",
-    "adamw_10": "AdamW, weight decay 10",
+    "adam_l2": "Adam + L2 penalty 5e-4",
+    "l1": "Adam + L1 penalty 1e-5",
+    "adamw_1": "AdamW, decoupled weight decay 1",
+    "adamw_10": "AdamW, decoupled weight decay 10",
     "drop_25": "dropout 0.25",
     "drop_75": "dropout 0.75",
     "smooth_05": "label smoothing 0.05",
@@ -85,7 +93,7 @@ def variant_settings(settings, variant):
     s = dict(settings)
     r = VARIANTS[variant]
     s.update(optimizer=r.get("optimizer", "adam"), label_smoothing=r.get("label_smoothing", 0.0), ema=r.get("ema"),
-             ema_bn=r.get("ema_bn", False))
+             ema_bn=r.get("ema_bn", False), l1=r.get("l1", 0.0))
     if "weight_decay" in r:
         s["weight_decay"] = r["weight_decay"]
     if "dropout" in r:
@@ -139,7 +147,7 @@ def recompute_bn(module, loader, device, amp, batches):
 
 
 def fit(model, train_loader, es_loader, y_es, settings, device, out_dir, drive_dir=None):
-    """Step 6d's loop (ic.fit) with three switches from `settings`: optimizer ("adam" with L2 as in 6d, or "adamw"
+    """Step 6d's loop (ic.fit) with three switches from `settings`: optimizer ("adam", with an L2 penalty when weight_decay > 0 (6d: 0), or "adamw"
     with decoupled decay), label_smoothing, and ema (decay; the averaged weights are early-stopped and saved).
     Resumes from last.pt; last.pt is deleted when the variant is finished."""
     out_dir = Path(out_dir); out_dir.mkdir(parents=True, exist_ok=True)
@@ -153,6 +161,8 @@ def fit(model, train_loader, es_loader, y_es, settings, device, out_dir, drive_d
     else:
         ema = AveragedModel(model, multi_avg_fn=get_ema_multi_avg_fn(settings["ema"]), use_buffers=True)
     amp, smooth = settings["amp"], settings["label_smoothing"]
+    l1 = settings.get("l1", 0.0)
+    l1_weights = [m.weight for m in model.modules() if isinstance(m, (nn.Conv2d, nn.Linear))]
     history, best, bad, first = [], np.inf, 0, 1
     for src in (out_dir, drive_dir):
         if src is not None and (Path(src) / "last.pt").exists():
@@ -178,12 +188,15 @@ def fit(model, train_loader, es_loader, y_es, settings, device, out_dir, drive_d
             with ic.autocast(device, amp):
                 logits = model(x, t)
             loss = nn.functional.cross_entropy(logits.float(), y, label_smoothing=smooth)
+            data_loss = loss.detach()
+            if l1:
+                loss = loss + l1 * sum(w.abs().sum() for w in l1_weights)
             optimizer.zero_grad(set_to_none=True)
             loss.backward()
             optimizer.step()
             if ema is not None:
                 ema.update_parameters(model)
-            seen += len(y); loss_sum += loss.item() * len(y)
+            seen += len(y); loss_sum += data_loss.item() * len(y)
             if b % max(1, n_batches // 4) == 0:
                 print(f"    batch {b}/{n_batches} loss {loss_sum / seen:.4f} "
                       f"{seen / (time.perf_counter() - start):.0f} img/s", flush=True)

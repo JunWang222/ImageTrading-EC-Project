@@ -14,7 +14,9 @@ strong regularizer, did help the small student. Each variant changes one thing i
 |---|---|---|
 | `ema_bn` | exponential moving average of the weights (0.9995, with warm-up), BatchNorm statistics recomputed for the averaged weights; used for early stopping and scoring | smoother weights, often lower log loss |
 | `ema` | first EMA version: also averaged the BatchNorm statistics, which kept their start values and broke calibration (log loss 0.73). Kept as a record only | – |
-| `adamw_1`, `adamw_10` | AdamW with decoupled weight decay 1 / 10 (6d: none) | `10` is the hard one |
+| `adam_l2` | classic L2 penalty: Adam with loss + (λ/2)‖w‖², λ = 5e-4 (6d: λ = 0) | the textbook regularizer |
+| `l1` | L1 penalty: Adam with loss + λ·‖w‖₁ over conv and linear weights, λ = 1e-5 | pushes weights to exactly 0 (sparse filters) |
+| `adamw_1`, `adamw_10` | AdamW, decoupled weight decay 1 / 10 (6d: none). No penalty in the loss: each step shrinks every weight by (1 − lr·decay) outside Adam's scaling | `10` is the hard one |
 | `drop_25`, `drop_75` | head dropout 0.25 / 0.75 (6d: 0.5) | one weaker, one harder |
 | `smooth_05` | label smoothing 0.05 | pulls probabilities toward 0.5: likely worse log loss |
 | `seed_1`–`seed_4` → `ens5` | Step 6d's rule with four other seeds, averaged with 6d's model | an ensemble is not regularization, but it is the usual reference for lowering log loss |
@@ -43,8 +45,8 @@ torch.backends.cudnn.benchmark = True
 finished run** (e.g. `ema_bn` to run regularize_20261129_211409): only the new variant is trained.
 
 **Time (estimate, not measured):** one variant costs about one Step 6d training: about 15 minutes on an A100 (5 epochs
-of about 3 minutes in Step 6f), 1–1.5 hours on an L4. The default five (`ema_bn`, `adamw_10`, `drop_75`, `seed_1`, `seed_2`): about 1.5 hours on an A100, 5–7 hours on an
-L4. All ten: about 2.5–3 hours on an A100. The seeds are the noise floor: how much a retrain with the same rule moves
+of about 3 minutes in Step 6f), 1–1.5 hours on an L4. The default seven (`ema_bn`, `adam_l2`, `l1`, `adamw_10`, `drop_75`, `seed_1`, `seed_2`): about 2 hours on an A100, 7–9 hours on an
+L4. All twelve: about 2.5–3 hours on an A100. The seeds are the noise floor: how much a retrain with the same rule moves
 AUC and log loss by chance.
 """), code("""
 SMOKE = LOCAL_TEST
@@ -52,10 +54,10 @@ assert DEVICE.type == "cuda" or SMOKE, "Select a GPU runtime (A100 or L4)"
 RUN_ID = None
 STEP6D_RUN = None
 HORIZONS = [1]
-VARIANTS = ["ema_bn", "adamw_10", "drop_75", "seed_1", "seed_2"]   # hard regularizers + 2 seeds (noise floor)
-# all ten: VARIANTS = [v for v in rz.VARIANTS if v != "ema"]  (adds adamw_1, drop_25, smooth_05, seed_3, seed_4)
+VARIANTS = ["ema_bn", "adam_l2", "l1", "adamw_10", "drop_75", "seed_1", "seed_2"]   # regularizers + 2 seeds (noise floor)
+# all twelve: VARIANTS = [v for v in rz.VARIANTS if v != "ema"]  (adds adamw_1, drop_25, smooth_05, seed_3, seed_4)
 if SMOKE:
-    VARIANTS = ["ema_bn", "adamw_10", "smooth_05", "seed_1"]
+    VARIANTS = ["ema_bn", "adam_l2", "l1", "seed_1"]
 GAP_ROWS = 300 if SMOKE else 50_000   # fixed training subset for the eval-mode train loss
 REF = rz.REF
 ENS = [REF] + [f"reg_{s}" for s in rz.SEEDS if s in VARIANTS]   # members of the seed ensemble
@@ -76,7 +78,7 @@ mf.save_settings(RUN_DRIVE, RESUME, settings=SETTINGS, variants={v: rz.VARIANTS[
 print("RUN_ID:", RUN_ID, "->", RUN_DRIVE)
 print("Step 6d run:", STEP6D_DIR.name, "| Step 6b run:", STEP6B_DIR.name, "| cells:", [c["name"] for c in CELLS])
 display(pd.DataFrame([dict(variant=v, label=rz.LABELS[v], **{k: rz.variant_settings(SETTINGS, v)[k] for k in
-                      ("optimizer", "weight_decay", "dropout", "label_smoothing", "ema", "ema_bn", "seed")}) for v in VARIANTS]))
+                      ("optimizer", "weight_decay", "dropout", "label_smoothing", "ema", "ema_bn", "l1", "seed")}) for v in VARIANTS]))
 """), md("""
 ## 3. Step 6d's windows, numbers and strip scales
 """), code("""
@@ -216,7 +218,7 @@ Read AUC and log loss together: a variant only "helps" when log loss is lower (b
 - **Regularizers tied with `pure_all`, gap already small**: there was no overfitting for them to remove; the ceiling
   is the information in the picture.
 - **A regularizer better on log loss**: the 6d model's probabilities were slightly overconfident or noisy; keep it.
-- **`adamw_10`, `drop_75` or `smooth_05` worse**: too much regularization underfits (or, for smoothing, biases the
+- **`adam_l2`, `l1`, `adamw_10`, `drop_75` or `smooth_05` worse**: too much regularization underfits (or, for smoothing, biases the
   probabilities toward 0.5).
 - **`ens5` better while single regularizers tie**: the remaining error is seed noise, which averaging removes and
   regularization does not.
