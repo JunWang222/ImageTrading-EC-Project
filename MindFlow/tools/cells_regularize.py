@@ -25,7 +25,7 @@ Same picture, CNN, windows, rows and early-stopping rule as Step 6d. Reported fo
 paired day-bootstrap checks against 6d's `pure_all` (a result is "tied" only when both are tied), learning curves,
 and the **generalization gap**: eval-mode log loss (dropout off) on a fixed 50,000-window training subset vs validation.
 """)]
-    c += setup("""
+    cells = setup("""
 import chartcnn
 import indicator_cnn as ic
 import regime as rg
@@ -38,6 +38,12 @@ fm.register()
 print("regularize", rz.__version__, "| pure_image", pi.__version__, "| indicator_cnn", ic.__version__)
 torch.backends.cudnn.benchmark = True
 """)
+    # Outside Colab (HPC): `tools/run_notebook.py` sets MINDFLOW_HERE without the synthetic-data switch.
+    old = "if LOCAL_TEST:\n    HERE, LOCAL_ROOT"
+    assert old in cells[1]["source"]
+    cells[1]["source"] = cells[1]["source"].replace(old, 'if LOCAL_TEST or "MINDFLOW_HERE" in os.environ:\n    HERE, LOCAL_ROOT')
+    cells[0]["source"] += "\nOutside Colab (HPC) run it with `python MindFlow/tools/run_notebook.py <home> Step6g_Regularization`."
+    c += cells
     c += [md("""
 ## 2. Configuration
 `STEP6D_RUN = None` takes the newest Step 6d run (which names its Step 6b run). **To resume after a disconnect**, set
@@ -99,7 +105,10 @@ print("parameters (every variant):", f"{ic.count(rz.build(SETTINGS))['total']:,}
 """), md("""
 ## 4. Train (validation 2023)
 Each variant is saved as it finishes. Step 6d's own `pure_all` scores are joined on the same rows, and the 5-seed
-ensemble `ens5` is the mean probability of 6d's model and `seed_1`–`seed_4`.
+ensemble `ens5` is the mean probability of 6d's model and `seed_1`–`seed_4`. After every epoch the model is also scored
+in eval mode on the fixed training subset of section 6 (`GAP_ROWS` windows), so each `history.csv` has a training log
+loss and AUC comparable with the early-stop days (`train_eval_log_loss`, `train_eval_auc`, `epoch_gap`). This only
+reads the model: training and early stopping are unchanged.
 """), code("""
 RESULTS, VA, TR, INFO, t0 = {}, {}, {}, {}, time.perf_counter()
 REN = {"score_pure_pure_all": "score_pure_all", "score_pure_pure_key": "score_pure_key"}
@@ -113,7 +122,8 @@ for i, cell in enumerate(CELLS, 1):
     es_days = np.sort(va.decision_date.unique())[::SETTINGS["early_stop_every_kth_day"]]
     es = va[va.decision_date.isin(es_days)].reset_index(drop=True)
     VA[name], TR[name] = va, tr
-    data = dict(train=tr, es=es, valid=va, scales=SCALES, market_close=MC, lrv=LRV, numbers=NUM)
+    gap_sub = tr.sample(min(GAP_ROWS, len(tr)), random_state=0).reset_index(drop=True)   # same subset as section 6
+    data = dict(train=tr, es=es, valid=va, gap=gap_sub, scales=SCALES, market_close=MC, lrv=LRV, numbers=NUM)
     keep = ["security_index", "permno", "end_index", "decision_date", "label", "forward_return", "xs_return"]
     pred = va[keep].copy()
     info = dict(cell=cell, prior=float(tr.label.mean()), parameters={}, best_epoch={}, epochs={}, minutes_trained={},
@@ -178,21 +188,37 @@ GAP = pd.DataFrame(GAP).set_index("model")
 GAP.to_csv(RUN_DRIVE / "generalization_gap.csv"); display(GAP.round(4))
 """), md("""
 ## 7. Learning curves
-Training loss (dashed; running mean with dropout on, and with smoothing for `smooth_05`) and log loss on the
-early-stopping days (solid) per epoch; the star marks the epoch that was kept. Seeds are left out for readability.
+Per epoch: log loss on the early-stopping days (validation, solid), the eval-mode log loss on the fixed training subset
+(dashed; dropout off, comparable with validation) and the running training loss of the epoch (dotted; dropout on, with
+smoothing for `smooth_05`, not comparable). The star marks the epoch that was kept. Step 6d's `pure_all` has only the
+running training loss (its run did not monitor the subset). Seeds are left out of the figure; every variant and epoch is
+in `epoch_losses.csv`.
 """), code("""
+hist = {REF: STEP6D_DIR / cell0 / REF / "history.csv"}
+hist |= {v: next((p for p in (RUN_DRIVE / cell0 / v / "history.csv", RUN_LOCAL / cell0 / v / "history.csv") if p.exists()), None)
+         for v in VARIANTS}
+EPOCHS = pd.concat([pd.read_csv(p).assign(variant=v) for v, p in hist.items() if p is not None and Path(p).exists()],
+                   ignore_index=True)
+best = EPOCHS.groupby("variant").es_log_loss.transform("min")
+EPOCHS["kept"] = EPOCHS.es_log_loss == best
+cols = ["variant", "epoch", "train_loss", "train_eval_log_loss", "train_eval_auc", "es_log_loss", "es_auc", "epoch_gap",
+        "kept", "train_seconds"]
+EPOCHS = EPOCHS[[c for c in cols if c in EPOCHS.columns]]
+EPOCHS.to_csv(RUN_DRIVE / "epoch_losses.csv", index=False)
+display(EPOCHS.round(4))
 fig, ax = plt.subplots(figsize=(9, 5))
-curves = {REF: STEP6D_DIR / cell0 / REF / "history.csv"}
-curves |= {v: next((p for p in (RUN_DRIVE / cell0 / v / "history.csv", RUN_LOCAL / cell0 / v / "history.csv") if p.exists()), None)
-           for v in VARIANTS if v not in rz.SEEDS}
-for k, (v, path) in enumerate(curves.items()):
-    if path is None or not Path(path).exists():
+for k, v in enumerate([v for v in hist if v not in rz.SEEDS]):
+    h = EPOCHS[EPOCHS.variant == v]
+    if h.empty:
         continue
-    h = pd.read_csv(path); col = f"C{k}"
-    ax.plot(h.epoch, h.train_loss, ls="--", color=col, lw=1)
+    col = f"C{k}"
     ax.plot(h.epoch, h.es_log_loss, color=col, marker="o", ms=3, label=v)
+    if "train_eval_log_loss" in h and h.train_eval_log_loss.notna().any():
+        ax.plot(h.epoch, h.train_eval_log_loss, ls="--", color=col, lw=1.2)
+    ax.plot(h.epoch, h.train_loss, ls=":", color=col, lw=0.8)
     b = h.loc[h.es_log_loss.idxmin()]; ax.plot(b.epoch, b.es_log_loss, "*", color=col, ms=12)
-ax.set_xlabel("epoch"); ax.set_ylabel("loss"); ax.legend(fontsize=8); ax.set_title(f"{cell0}: dashed = train, solid = early-stop days")
+ax.set_xlabel("epoch"); ax.set_ylabel("log loss"); ax.legend(fontsize=8)
+ax.set_title(f"{cell0}: solid = validation (early-stop days), dashed = train subset (eval mode), dotted = running train loss", fontsize=9)
 fig.tight_layout(); fig.savefig(RUN_DRIVE / "learning_curves.png", dpi=130); plt.show()
 """), md("""
 ## 8. Takeaways

@@ -40,7 +40,7 @@ from torch.optim.swa_utils import AveragedModel, get_ema_multi_avg_fn
 import indicator_cnn as ic
 import pure_image as pi
 
-__version__ = "2026-11-30.1"
+__version__ = "2026-12-01.1"
 
 REF = "pure_all"
 VARIANTS = {
@@ -146,9 +146,12 @@ def recompute_bn(module, loader, device, amp, batches):
     module.train(training)
 
 
-def fit(model, train_loader, es_loader, y_es, settings, device, out_dir, drive_dir=None):
+def fit(model, train_loader, es_loader, y_es, settings, device, out_dir, drive_dir=None, monitor=None):
     """Step 6d's loop (ic.fit) with three switches from `settings`: optimizer ("adam", with an L2 penalty when weight_decay > 0 (6d: 0), or "adamw"
     with decoupled decay), label_smoothing, and ema (decay; the averaged weights are early-stopped and saved).
+    `monitor` = (loader, labels) of a fixed training subset: after every epoch the scored model is also evaluated on it
+    in eval mode (dropout off), so history.csv holds a training log loss comparable with the early-stop log loss.
+    Monitoring only reads the model; it does not change training or early stopping.
     Resumes from last.pt; last.pt is deleted when the variant is finished."""
     out_dir = Path(out_dir); out_dir.mkdir(parents=True, exist_ok=True)
     opt_cls = torch.optim.AdamW if settings["optimizer"] == "adamw" else torch.optim.Adam
@@ -207,9 +210,17 @@ def fit(model, train_loader, es_loader, y_es, settings, device, out_dir, drive_d
         row = dict(epoch=epoch, train_loss=loss_sum / seen, train_seconds=time.perf_counter() - start,
                    es_log_loss=log_loss(y_es, np.clip(p, 1e-7, 1 - 1e-7), labels=[0, 1]),
                    es_auc=roc_auc_score(y_es, p) if 0 < y_es.mean() < 1 else np.nan)
+        if monitor is not None:
+            m_loader, y_m = monitor
+            q = ic.predict(scored, m_loader, device, amp)
+            row.update(train_eval_log_loss=log_loss(y_m, np.clip(q, 1e-7, 1 - 1e-7), labels=[0, 1]),
+                       train_eval_auc=roc_auc_score(y_m, q) if 0 < y_m.mean() < 1 else np.nan)
+            row["epoch_gap"] = row["es_log_loss"] - row["train_eval_log_loss"]
         history.append(row)
+        extra = (f" | train subset (eval mode): AUC {row['train_eval_auc']:.4f}, log loss {row['train_eval_log_loss']:.5f}"
+                 if monitor is not None else "")
         print(f"  epoch {epoch}: train loss {row['train_loss']:.4f} | early-stop days: AUC {row['es_auc']:.4f}, "
-              f"log loss {row['es_log_loss']:.5f} | {row['train_seconds'] / 60:.1f} min")
+              f"log loss {row['es_log_loss']:.5f}{extra} | {row['train_seconds'] / 60:.1f} min")
         if row["es_log_loss"] < best:
             torch.save(dict(model=scored.state_dict(), epoch=epoch), out_dir / "best.pt")
             ic._mirror(out_dir / "best.pt", drive_dir)
@@ -252,8 +263,9 @@ def run_variant(variant, prepared, data, settings, device, local_dir, drive_dir=
         return ic.make_loader(ds, b, w, shuffle, s["seed"])
 
     t0 = time.perf_counter()
+    monitor = (mk("gap", "train", False, ebs), data["gap"].label.to_numpy()) if data.get("gap") is not None else None
     history = fit(model, mk("train", "train", True, bs), mk("es", "valid", False, ebs), data["es"].label.to_numpy(),
-                  s, device, local_dir, drive_dir)
+                  s, device, local_dir, drive_dir, monitor=monitor)
     model.load_state_dict(torch.load(local_dir / "best.pt", map_location=device, weights_only=False)["model"])
     p = ic.predict(model, mk("valid", "valid", False, ebs), device, s["amp"])
     info = dict(parameters=n, change=VARIANTS[variant], minutes=(time.perf_counter() - t0) / 60,
