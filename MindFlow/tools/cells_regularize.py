@@ -49,6 +49,9 @@ torch.backends.cudnn.benchmark = True
 `STEP6D_RUN = None` takes the newest Step 6d run (which names its Step 6b run). **To resume after a disconnect**, set
 `RUN_ID` to the printed id and Run all: finished variants are skipped. The same works for **adding a variant to a
 finished run** (e.g. `ema_bn` to run regularize_20261129_211409): only the new variant is trained.
+If a GPU job stops after training (sections 5–7 run on the CPU and a GPU node can be cancelled as idle), finish it on
+a CPU node with `RUN_ID` set and `ALLOW_CPU = True`: every variant is loaded, nothing is trained, and section 6 scores
+the training subset in float32 instead of bfloat16.
 
 **Time (estimate, not measured):** one variant costs about one Step 6d training: about 15 minutes on an A100 (5 epochs
 of about 3 minutes in Step 6f), 1–1.5 hours on an L4. The default seven (`ema_bn`, `adam_l2`, `l1`, `adamw_10`, `drop_75`, `seed_1`, `seed_2`): about 2 hours on an A100, 7–9 hours on an
@@ -56,7 +59,8 @@ L4. All twelve: about 2.5–3 hours on an A100. The seeds are the noise floor: h
 AUC and log loss by chance.
 """), code("""
 SMOKE = LOCAL_TEST
-assert DEVICE.type == "cuda" or SMOKE, "Select a GPU runtime (A100 or L4)"
+ALLOW_CPU = False   # True only to finish sections 5-7 of a run whose variants are all trained (CPU node, no training)
+assert DEVICE.type == "cuda" or SMOKE or ALLOW_CPU, "Select a GPU runtime (A100 or L4)"
 RUN_ID = None
 STEP6D_RUN = None
 HORIZONS = [1]
@@ -79,6 +83,10 @@ assert CELLS, f"no finished Step 6d cell for horizons {HORIZONS}"
 RUN_ID, RUN_DRIVE, RESUME = mf.new_run(HERE, "6g", RUN_ID, "regularize", LOCAL_TEST)
 RUN_LOCAL = LOCAL_ROOT / "work" / RUN_DRIVE.parent.name / RUN_ID
 RUN_LOCAL.mkdir(parents=True, exist_ok=True)
+if DEVICE.type != "cuda" and not SMOKE:
+    missing = [f"{c['name']}/{v}" for c in CELLS for v in VARIANTS
+               if not all((RUN_DRIVE / c["name"] / v / f).exists() for f in ("valid_prob.npy", "variant.json"))]
+    assert RESUME and not missing, f"ALLOW_CPU only finishes a run whose variants are all trained; missing {missing}"
 mf.save_settings(RUN_DRIVE, RESUME, settings=SETTINGS, variants={v: rz.VARIANTS[v] for v in VARIANTS}, cells=CELLS,
                  step6d=STEP6D_DIR.name, step6b=STEP6B_DIR.name, regularize=rz.__version__)
 print("RUN_ID:", RUN_ID, "->", RUN_DRIVE)
