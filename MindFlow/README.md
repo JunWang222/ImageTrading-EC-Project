@@ -19,6 +19,7 @@ identical rows for every model. Every model reports its parameter count (HGB: tr
 | 6b | Final model and the held-out test | `Step6b_Final_Model` | hybrid CNN (chart + EWSD band + 43 numbers) vs HGB 43, MLP 43; test 2024–2025 once |
 | 6c | What is the volatility forecast worth? | `Step6c_Volatility_Use` | IC / ICIR, low-minus-high volatility long-short, volatility sizing |
 | 6d | Can a model that sees only pictures reach the final model if the numbers are drawn into the picture? | `Step6d_Pure_Image` | CNN on chart + EWSD + fixed-scale strips (time of day, SPY volatility, volume, multi-day RV), with and without all 43 numbers drawn as bars; no numbers input; paired with 6b and 4a |
+| 6g | Does the pure-image CNN overfit, and does stronger regularization help? | `Step6g_Regularization` | Step 6d's `pure_all` retrained with one change each: weight EMA (BatchNorm recomputed), Adam + L2, L1, AdamW (decoupled decay 10), dropout 0.75, two more seeds (seed ensemble `ens5`); eval-mode loss on a fixed training subset every epoch (generalization gap, learning curves); paired with 6d, 6b and HGB 43 |
 | 7b | Can a much smaller model do as well? | `Step7b_Distillation` | small CNN, half-height CNN and numbers-only MLP students, trained on labels or distilled from the 6b final CNN; AUC, parameters, GPU speed |
 | 7b+ | The same for the pure-image model | `Step7b_plus_Pure_Image_Distillation` | small, half-height and tiny pure-image CNN students distilled from the 6d `pure_all` CNN |
 | 8a | What did the pure-image CNN learn? | `Step8a_Inside_Pure_CNN` | Fixed Step 6d models on 2023 pictures: region / time / number-strip occlusion, activation × weight and channel ablation, Grad-CAM and gradient × input, linear probing of the 43 numbers; no training |
@@ -44,6 +45,7 @@ identical rows for every model. Every model reports its parameter count (HGB: tr
 - `indicator_cnn.py` chart variants (MA, EW volatility band), hybrid CNN + feature MLP, the features-only control
 - `feature_select.py` HGB feature selection
 - `pure_image.py` pure-image pictures (the numbers drawn on fixed scales) and their CNN (Step 6d)
+- `regularize.py` regularization variants of the pure-image CNN, eval-mode training loss, generalization gap (Step 6g); on a CPU node (no GPU) `--set ALLOW_CPU=True` finishes sections 5-8 of a run whose variants are all trained
 - `distill.py`, `pure_distill.py` knowledge distillation into small students (Steps 7b, 7b+)
 - `efficiency.py` parameter size and GPU speed measurement used by Steps 7b and 7b+
 - `inside_cnn.py` what the pure-image CNN uses: occlusion, activation × weight, saliency, probing (Step 8a)
