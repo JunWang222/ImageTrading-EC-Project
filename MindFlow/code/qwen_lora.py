@@ -16,18 +16,54 @@ from qwen_eval import LEGEND, MODEL_ID, QUESTION, answer_ids, evaluation_prompt,
 from qwen_probe import KEYS, atomic_save, build_inputs, build_shared_inputs, check_signature, run_directory
 
 
-def example_logit(model, processor, style, data, index, ids, shared):
+CNN_HINT = "A CNN trained for this task predicts A with probability {p:.2f}."
+
+
+def hint_scores(rows, scores, column):
+    aligned = rows[KEYS].merge(scores[KEYS + [column]], on=KEYS, how="left", validate="one_to_one")
+    values = aligned[column]
+    if not values.between(0, 1).all():
+        raise ValueError(f"{column} must cover every requested key with probabilities in [0, 1]")
+    return values.to_numpy(dtype=float)
+
+
+def load_cnn_hints(train, valid, report, oof_path, validation_path):
+    oof = pd.read_parquet(oof_path, columns=KEYS + ["order", "fold", "score_final_oof"])
+    prefix = oof.loc[oof.order.lt(len(train))].sort_values("order")
+    if prefix.order.tolist() != list(range(len(train))) or set(prefix.fold) != set(range(5)):
+        raise ValueError("Expected one ordered OOF score per shared training row across five folds")
+    pd.testing.assert_frame_equal(
+        prefix[KEYS].reset_index(drop=True), train[KEYS].reset_index(drop=True),
+        check_dtype=False, obj="CNN OOF training prefix",
+    )
+    metadata = KEYS + ["decision_date", "label"]
+    scores = pd.read_parquet(validation_path, columns=metadata + ["score_final"])
+    aligned = valid[metadata].merge(scores, on=KEYS, how="left", validate="one_to_one",
+                                   suffixes=("", "_cnn"))
+    if (not aligned.label.eq(aligned.label_cnn).all()
+            or not pd.to_datetime(aligned.decision_date).eq(pd.to_datetime(aligned.decision_date_cnn)).all()):
+        raise ValueError("CNN validation dates or labels differ from the shared Qwen rows")
+    validation = hint_scores(valid, scores, "score_final")
+    if not np.allclose(validation[:len(report)], report["6b_cnn_probability"], rtol=0, atol=1e-7):
+        raise ValueError("score_final differs from the existing 6b CNN baseline")
+    return hint_scores(train, prefix, "score_final_oof"), validation
+
+
+def example_logit(model, processor, style, data, index, ids, shared, hints=None):
     _, numbers, charts = data
     image = Image.fromarray(charts[style].image(index)).convert("RGB")
-    batch = model_inputs(processor, image, evaluation_prompt(style, numbers.iloc[index], shared), model.device)
+    prompt = evaluation_prompt(style, numbers.iloc[index], shared)
+    if hints is not None:
+        prompt = prompt[:-len(QUESTION)] + CNN_HINT.format(p=hints[index]) + "\n" + QUESTION
+    batch = model_inputs(processor, image, prompt, model.device)
     scores = model(**batch, use_cache=False, logits_to_keep=1).logits[0, -1, ids].float()
     return scores[0] - scores[1]
 
 
 @torch.no_grad()
-def evaluate(model, processor, style, data, indices, ids, shared):
+def evaluate(model, processor, style, data, indices, ids, shared, hints=None):
     model.eval()
-    logits = torch.stack([example_logit(model, processor, style, data, i, ids, shared) for i in indices])
+    logits = torch.stack([example_logit(model, processor, style, data, i, ids, shared, hints) for i in indices])
     labels = torch.tensor(data[0].label.iloc[indices].tolist(), device=logits.device, dtype=torch.float32)
     loss = F.binary_cross_entropy_with_logits(logits, labels).item()
     return loss, logits.cpu()
@@ -89,7 +125,8 @@ def grid_selection(path, report):
 
 
 def run_lora(prepared, bundle, output_root, probe, style="6d", epochs=3, max_train=None, run_id=None,
-             *, ranked_valid=None, lr=2e-5, rank=8, seed_override=None, finalize=False):
+             *, ranked_valid=None, lr=2e-5, rank=8, seed_override=None, finalize=False,
+             cnn_oof=None, cnn_validation=None):
     import peft
     import transformers
     from peft import LoraConfig, get_peft_model, get_peft_model_state_dict, set_peft_model_state_dict
@@ -113,6 +150,12 @@ def run_lora(prepared, bundle, output_root, probe, style="6d", epochs=3, max_tra
     if grid and (settings.get("train_rows_requested") != 50_000 or max_train is not None
                  or not settings.get("shared_train_keys")):
         raise ValueError("The grid requires a completed shared 50k probe and all its training rows")
+    if (cnn_oof is None) != (cnn_validation is None) or (cnn_oof is not None and (not grid or style != "6b")):
+        raise ValueError("CNN hint requires both score files and the shared 6b grid")
+    if cnn_oof is not None:
+        for path in (cnn_oof, cnn_validation):
+            if not path.is_file():
+                raise FileNotFoundError(path)
     selection = grid_selection(ranked_valid, pred) if grid else None
     seed = settings["seed"] if seed_override is None else seed_override
     torch.manual_seed(seed)
@@ -158,6 +201,10 @@ def run_lora(prepared, bundle, output_root, probe, style="6d", epochs=3, max_tra
     else:
         fixed_train = rng.choice(train_indices, size=min(128, len(train_indices)), replace=False)
         validation = np.arange(len(valid))
+    train_hints, validation_hints = (
+        load_cnn_hints(train, valid, pred, cnn_oof, cnn_validation)
+        if cnn_oof is not None else (None, None)
+    )
     labels = valid.label.iloc[validation].to_numpy()
 
     output = run_directory(output_root, run_id, "qwen_lora")
@@ -173,13 +220,18 @@ def run_lora(prepared, bundle, output_root, probe, style="6d", epochs=3, max_tra
                                         ("qwen_eval.py", "qwen_probe.py", "qwen_lora.py")})
     else:
         signature["epochs"] = epochs
+    hint_settings = {}
+    if cnn_oof is not None:
+        hint_settings = dict(cnn_hint=CNN_HINT, cnn_oof_sha256=sha256(cnn_oof),
+                             cnn_validation_sha256=sha256(cnn_validation))
+        signature.update(hint_settings)
     check_signature(output, signature)
     summary_path = output / "summary.csv"
     if grid and summary_path.exists():
         raise ValueError("This run already reported on ranks 0–39. Use a new run ID for more training.")
     accumulation, decay = 16, 0.01
     (output / "settings.json").write_text(json.dumps({
-        **settings, "mode": "lora", "input_style": style, "probe_reference": str(probe.resolve()),
+        **settings, **hint_settings, "mode": "lora", "input_style": style, "probe_reference": str(probe.resolve()),
         "code_commit": commit,
         "code_dirty": bool(subprocess.check_output(["git", "-C", str(repo), "status", "--porcelain"], text=True).strip()),
         "gpu": torch.cuda.get_device_name(0), "torch": torch.__version__, "peft": peft.__version__,
@@ -233,7 +285,7 @@ def run_lora(prepared, bundle, output_root, probe, style="6d", epochs=3, max_tra
             group = order[offset:offset + accumulation]
             optimizer.zero_grad(set_to_none=True)
             for i in group:
-                logit = example_logit(model, processor, style, data["train"], i, ids, bool(shared_train))
+                logit = example_logit(model, processor, style, data["train"], i, ids, bool(shared_train), train_hints)
                 loss = F.binary_cross_entropy_with_logits(logit, train_y[i])
                 (loss / len(group)).backward()
                 cumulative += loss.detach().item()
@@ -244,8 +296,8 @@ def run_lora(prepared, bundle, output_root, probe, style="6d", epochs=3, max_tra
                 save_progress(epoch, seen, cumulative)
             if offset % (8 * accumulation) == 0 or seen == len(order):
                 print(f"Epoch {epoch}: {seen}/{len(order)} train rows, loss={cumulative / seen:.4f}", flush=True)
-        train_eval, _ = evaluate(model, processor, style, data["train"], fixed_train, ids, bool(shared_train))
-        val_loss, logits = evaluate(model, processor, style, data["validation"], validation, ids, bool(shared_train))
+        train_eval, _ = evaluate(model, processor, style, data["train"], fixed_train, ids, bool(shared_train), train_hints)
+        val_loss, logits = evaluate(model, processor, style, data["validation"], validation, ids, bool(shared_train), validation_hints)
         if not torch.isfinite(logits).all() or not np.isfinite(train_eval):
             raise RuntimeError(f"Non-finite loss or logits at epoch {epoch}")
         auc = float(roc_auc_score(labels, logits))
@@ -255,6 +307,8 @@ def run_lora(prepared, bundle, output_root, probe, style="6d", epochs=3, max_tra
         if grid:
             scores = valid.iloc[validation][KEYS + ["decision_date", "label"]].copy()
             scores["rank_in_day"] = selection.rank_in_day.to_numpy()
+            if validation_hints is not None:
+                scores["cnn_hint_probability"] = validation_hints[validation]
             scores["logit"] = logits.numpy()
             scores["probability"] = logits.sigmoid().numpy()
             scores.to_parquet(output / f"selection_epoch_{epoch:02d}.parquet", index=False)
@@ -301,11 +355,13 @@ def run_lora(prepared, bundle, output_root, probe, style="6d", epochs=3, max_tra
             return pd.DataFrame(history)
         selected = torch.load(output / "best_selection.pt", map_location="cpu", weights_only=True)
         set_peft_model_state_dict(model, selected["adapter"])
-        _, logits = evaluate(model, processor, style, data["validation"], np.arange(len(pred)), ids, True)
+        _, logits = evaluate(model, processor, style, data["validation"], np.arange(len(pred)), ids, True, validation_hints)
         if not torch.isfinite(logits).all():
             raise RuntimeError("Non-finite final reporting logits")
         pred[f"{style}_lora_logit"] = logits.numpy()
         pred[f"{style}_lora_probability"] = logits.sigmoid().numpy()
+        if validation_hints is not None:
+            pred["cnn_hint_probability"] = validation_hints[:len(pred)]
         pred.to_parquet(output / "predictions.parquet", index=False)
         labels = pred.label.to_numpy()
         table = pd.DataFrame([
@@ -349,11 +405,14 @@ def main():
     parser.add_argument("--rank", type=int, default=8)
     parser.add_argument("--seed", type=int)
     parser.add_argument("--finalize", action="store_true")
+    parser.add_argument("--cnn-oof-train", type=Path)
+    parser.add_argument("--cnn-validation", type=Path)
     args = parser.parse_args()
     run_lora(args.prepared, args.bundle, args.output, args.lora_reference,
              style=args.lora_style, epochs=args.lora_epochs, run_id=args.run_id,
              ranked_valid=args.ranked_validation, lr=args.learning_rate, rank=args.rank,
-             seed_override=args.seed, finalize=args.finalize)
+             seed_override=args.seed, finalize=args.finalize,
+             cnn_oof=args.cnn_oof_train, cnn_validation=args.cnn_validation)
 
 
 if __name__ == "__main__":
